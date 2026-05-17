@@ -1,0 +1,562 @@
+---
+title: "Canadian Election Support Post-Stratification"
+author: "Portfolio version of a university group project"
+date: November 13, 2025
+subtitle: "Demographic adjustment using survey and census data"
+format: pdf
+editor: visual
+---
+
+```{r, include=FALSE}
+library(conflicted)
+conflict_prefer("select", "dplyr")
+conflict_prefer("filter", "dplyr")
+conflict_prefer("lag", "dplyr")
+```
+
+```{r, include=FALSE}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE)
+library(openintro)
+library(tidyverse)
+library(dplyr)
+
+```
+
+# 1 Introduction
+
+Public opinion plays a critical role in democratic systems, shaping election outcomes, policy debates, and long-term political trends. In Canada, national elections are influenced by a wide range of demographic factors, including age, gender, education, and regional identity. However, measuring political preferences accurately is challenging because survey samples rarely represent the population perfectly. This study uses individual-level survey data from the 2021 Canadian Election Study (CES), combined with demographic population counts from the 2021 Canadian Census. The 2021 Canadian Election Study (CES) offers rich information about respondents’ political attitudes and intended vote choices, but like most surveys, it suffers from issues such as nonresponse bias, sampling variability, and differential participation across demographic groups. For instance, younger adults and individuals with lower levels of education tend to be underrepresented in political surveys (Blais & Loewen, 2009), a pattern known as nonresponse bias, which can distort the raw vote-share estimates derived from the CES alone. To improve the accuracy of these estimates, surveys must be adjusted to reflect the demographic composition of the real population.
+
+To address these challenges, this project combines the CES with demographic benchmarks from the 2021 Canadian Census. Using logistic regression and post-stratification, we produce adjusted estimates of national vote support for five major political parties: the Liberal Party, Conservative Party, New Democratic Party (NDP), Bloc Québécois, and Green Party. Post-stratification is a standard statistical technique for correcting imbalances between survey samples and the true population structure by reweighting model-based predictions (Gelman and Little 1997). By integrating Census population counts into our model, we aim to approximate the voting preferences of the Canadian electorate more accurately than through unweighted survey proportions.
+
+The importance of this analysis extends beyond predicting vote shares. Accurately estimating party support provides insights into democratic representation and highlights which demographic groups are shaping electoral outcomes. Prior research shows that political attitudes vary systematically with age, education, and region (Gidengil et al. 2012). Understanding these patterns is crucial for interpreting election results and for identifying groups that may be politically disengaged or underrepresented. Our analysis contributes to this broader conversation by examining how demographic factors influence vote choice and how sample composition affects national estimates.
+
+Our research question is: **How do post-stratified estimates of federal party support differ from raw CES proportions, and which demographic factors explain these gaps?** We hypothesize that post-stratification will shift estimated shares because the CES overrepresents older and more-educated respondents; consistent with prior work on Canadian political behaviour (Blais 2000; Fournier et al. 2019), we expect the NDP and Green to gain and the Conservatives to decline after adjustment. The **purpose** of this report is to produce population-representative national party shares by fitting one-vs-rest logistic models to CES data (age, province, education, gender), predicting to census cells, and post-stratifying to the 2021 Census.
+
+# 2 Data
+
+The data used in this project come from two sources: the 2021 Canadian Election Study (CES) and the 2021 Canadian Census. The CES is a national online survey conducted during the 2021 federal election using stratified sampling to collect individual-level information on demographics, political attitudes, and voting behaviour. Because participation is voluntary, the CES does not perfectly reflect the true population distribution. To correct for this, we incorporate the 2021 Census of Population, which is conducted by Statistics Canada every five years and provides authoritative demographic counts for nearly all Canadian residents. The Census microdata supply population proportions for age, education, province, and gender—variables that allow us to post-stratify the CES estimates and improve their population representativeness.
+
+```{r, include = FALSE}
+# Here you can load in and clean the census data (you may need to do the cleaning in a separate R script). 
+
+census_data <- read_csv("../data/canada_census2021.csv")
+
+# You may need additional chunks, in case you want to include some of the cleaning output.
+
+census_data <- read_csv("../data/canada_census2021.csv") %>%
+  mutate(
+    ### ------------ AGE (groups) ------------
+    age = case_when(
+      agegrp %in% 7:9   ~ "18-29",   # 18–29
+      agegrp %in% 10:12 ~ "30-44",   # 30–44
+      agegrp %in% 13:16 ~ "45-64",   # 45–64
+      agegrp %in% 17:21 ~ "65plus",  # 65+
+      TRUE ~ NA_character_
+    ),
+
+    ### ------------ PROVINCE ------------
+    prov = case_when(
+      pr == 10 ~ "NL",
+      pr == 11 ~ "PE",
+      pr == 12 ~ "NS",
+      pr == 13 ~ "NB",
+      pr == 24 ~ "QC",
+      pr == 35 ~ "ON",
+      pr == 46 ~ "MB",
+      pr == 47 ~ "SK",
+      pr == 48 ~ "AB",
+      pr == 59 ~ "BC",
+      pr == 70 ~ "Territories",   # YT / NT / NU
+      TRUE ~ NA_character_
+    ),
+
+    ### ------------ EDUCATION (3 levels) ------------
+    # hdgree codes from codebook
+    education = case_when(
+      hdgree %in% 1:2    ~ "HS_or_less",          # ≤ high school
+      hdgree %in% 3:8    ~ "College_or_postsec",  # trades / college / non-uni postsec
+      hdgree %in% 9:13   ~ "Bachelor_or_higher",  # bachelor +
+      hdgree %in% c(88, 99) ~ NA_character_,      # missing / not appl.
+      TRUE ~ NA_character_
+    ),
+
+    ### ------------ GENDER (binary only) ------------
+    # 1 = Woman, 2 = Man in the census file
+    gender = case_when(
+      gender == 1 ~ "Woman",
+      gender == 2 ~ "Man",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  # keep only rows with complete poststrat vars
+  filter(
+    !is.na(age),
+    !is.na(prov),
+    !is.na(education),
+    !is.na(gender)
+  ) %>%
+  # keep only variables we actually need for poststrat
+  select(age, prov, education, gender)
+```
+
+To prepare the data for analysis, we cleaned and harmonized both datasets so that the variables were defined consistently across the CES and Census. Post-stratification requires identical categories in both sources, so we recoded age, education, province, and gender into matching groups. Age was grouped into four brackets (18–29, 30–44, 45–64, 65+). CES respondents reported exact ages, while the Census reports age in ranges (e.g., 20–24, 25–29); we combined these Census ranges to match the CES age brackets. Province identifiers also differed: the CES uses codes 1–13, while the Census uses two-digit geographic codes (e.g., 35 for Ontario). To make the datasets comparable, we recoded all provinces into the familiar two-letter postal abbreviations and combined the three territories into a single “Territories” category. Education originally appeared as many detailed categories in both sources, so we created three shared groups—high school or less, college or other non-university postsecondary, and bachelor’s degree or higher. Finally, because the Census only reports male and female, while the CES includes four gender categories, we retained only “Man” and “Woman” and dropped nonbinary/other responses. All cases with missing values were removed to ensure complete alignment between the two datasets.
+
+```{r, include = FALSE}
+
+# Here you can load in and clean the survey data (you may want to do the cleaning in a separate R script). 
+
+# We can load it in:
+survey_data <- read_csv("../data/ces2021.csv")
+survey_data <- read_csv("../data/ces2021.csv") %>%
+  mutate(
+    ### ------------ AGE (groups) ------------
+    age = case_when(
+      cps21_age >= 18 & cps21_age <= 29 ~ "18-29",
+      cps21_age >= 30 & cps21_age <= 44 ~ "30-44",
+      cps21_age >= 45 & cps21_age <= 64 ~ "45-64",
+      cps21_age >= 65                  ~ "65plus",
+      TRUE ~ NA_character_
+    ),
+
+    ### ------------ PROVINCE (numeric codes) ------------
+    # cps21_province is coded 1–13 in the raw data
+    prov = case_when(
+      cps21_province == 1  ~ "AB",
+      cps21_province == 2  ~ "BC",
+      cps21_province == 3  ~ "MB",
+      cps21_province == 4  ~ "NB",
+      cps21_province == 5  ~ "NL",
+      cps21_province == 6  ~ "Territories",   # NWT
+      cps21_province == 7  ~ "NS",
+      cps21_province == 8  ~ "Territories",   # NU
+      cps21_province == 9  ~ "ON",
+      cps21_province == 10 ~ "PE",
+      cps21_province == 11 ~ "QC",
+      cps21_province == 12 ~ "SK",
+      cps21_province == 13 ~ "Territories",   # YT
+      TRUE ~ NA_character_
+    ),
+
+    ### ------------ EDUCATION (3 levels) ------------
+    # cps21_education codes 1–11, 12 = DK / prefer not to answer
+    education = case_when(
+      cps21_education %in% 1:5  ~ "HS_or_less",
+      cps21_education %in% 6:8  ~ "College_or_postsec",
+      cps21_education %in% 9:11 ~ "Bachelor_or_higher",
+      cps21_education == 12     ~ NA_character_,
+      TRUE ~ NA_character_
+    ),
+
+    ### ------------ GENDER (binary only) ------------
+    # 1 = Man, 2 = Woman in CES
+    gender = case_when(
+      cps21_genderid == 1 ~ "Man",
+      cps21_genderid == 2 ~ "Woman",
+      TRUE ~ NA_character_   # drop non-binary / other / DK
+    ),
+
+    ### ------------ OUTCOME: PARTY VOTE ------------
+    party = case_when(
+      cps21_votechoice == 1 ~ "Liberal",
+      cps21_votechoice == 2 ~ "Conservative",
+      cps21_votechoice == 3 ~ "NDP",
+      cps21_votechoice == 4 ~ "Bloc",
+      cps21_votechoice == 5 ~ "Green",
+      TRUE ~ NA_character_              # 6=Other, 7=DK/PNTA
+    )
+  ) %>%
+  # keep only complete cases on vars used in the model
+  filter(
+    !is.na(age),
+    !is.na(prov),
+    !is.na(education),
+    !is.na(gender),
+    !is.na(party)
+  ) %>%
+  # keep the variables you’ll actually use in the regression
+  select(age, prov, education, gender, party)
+```
+
+The cleaned dataset contains four key demographic predictors—age, province, education, and gender—each of which is categorical. **Age** is grouped into four brackets (18–29, 30–44, 45–64, and 65+). Age is included because political behaviour varies substantially across life stages; research shows younger and older adults differ in turnout habits and policy priorities (as discussed in Franklin, 2020, as cited in Gaspard, 2022). **Education** is coded into three levels: high school or less, college or other non-university postsecondary, and bachelor’s degree or higher. Education is a well-established determinant of political attitudes: better-educated Canadians tend to exhibit greater political knowledge and clearer political judgments (Cutler, 2008, as cited in Gaspard, 2022), and education becomes a central factor in political reasoning after early adolescence (Gaspard, 2022). **Province** is a categorical variable with 13 levels of abbreviations, corresponding to the Canadian provinces and territories. This variable captures the strong regional patterns in federal support, as respondents from different provinces represent distinct political contexts with differing levels of support for various parties. **Gender** is coded as “Man” or “Woman,” following the Census format, as gender differences in political preferences have been consistently observed in previous elections. Our outcome variable is **party (**partyvote intention), a categorical measure indicating whether the respondent intends to vote Liberal, Conservative, NDP, Bloc, or Green. In later sections, we model party support as a function of age, province, education, and gender.
+
+```{r, include=FALSE}
+# CES age distribution
+age_ces <- survey_data %>%
+  count(age) %>%
+  mutate(
+    prop_ces = n / sum(n),
+    perc_ces = round(100 * prop_ces, 1)
+  ) %>%
+  select(age, n_ces = n, prop_ces, perc_ces)
+
+# Census age distribution
+age_census <- census_data %>%
+  count(age) %>%
+  mutate(
+    prop_census = n / sum(n),
+    perc_census = round(100 * prop_census, 1)
+  ) %>%
+  select(age, n_census = n, prop_census, perc_census)
+
+# Combine into one table for the report
+age_summary <- full_join(age_ces, age_census, by = "age") %>%
+  arrange(age)
+
+# Overall party distribution
+party_summary <- survey_data %>%
+  count(party) %>%
+  mutate(
+    prop = n / sum(n),
+    perc = round(100 * prop, 1)
+  ) %>%
+  arrange(desc(n))
+
+# party by education (for the plot)
+party_by_education <- survey_data %>%
+  count(education, party) %>%
+  group_by(education) %>%
+  mutate(
+    prop = n / sum(n),
+    perc = round(100 * prop, 1)
+  ) %>%
+  ungroup()
+```
+
+**Table 1: Age distribution in the CES sample and the 2021 Canadian Census.**
+
+```{r echo=FALSE}
+knitr::kable(
+  age_summary,
+  caption   = "Table 1: Age distribution in the CES sample and the 2021 Canadian Census.",
+  col.names = c(
+    "Age group",
+    "n (CES)", "Proportion (CES)", "Percent (CES)",
+    "n (Census)", "Proportion (Census)", "Percent (Census)"
+  ),
+  digits = c(0, 0, 3, 1, 0, 3, 1)
+)
+```
+
+**Table 2: Party vote intention in the 2021 CES sample.**
+
+```{r echo=FALSE}
+knitr::kable(
+  party_summary,
+  caption   = "Table 2: Party vote intention in the 2021 CES sample.",
+  col.names = c("Party", "n", "Proportion", "Percent"),
+  digits = c(0, 0, 3, 1)
+)
+```
+
+We summarize the distributions of age and party vote intention to motivate the need for post-stratification and to provide an overview of the political preferences in our CES sample. **Table 1 (Age Distribution: CES vs. Census)** compares the age composition of the CES respondents with the true population proportions from the 2021 Canadian Census. Similar to patterns observed in previous years, the CES slightly underrepresents younger adults (14.3% CES vs. 18.4% Census for ages 18–29) and somewhat overrepresents individuals aged 45–64 (35.3% CES vs. 33.7% Census). These discrepancies once again highlight why raw survey estimates cannot be treated as population-representative without post-stratification adjustments. **Table 2 (Party Vote Intention in the CES Sample)** reports overall support levels for the five major federal parties. The Liberal Party has the highest share of intended votes in the sample (33.2%), followed closely by the Conservative Party (30.3%) and the NDP (22.8%). Support for the Bloc (11.1%) and the Green Party (2.6%) is smaller, reflecting their more regionally or issue-focused bases. These summary statistics provide a clear sense of the overall political landscape within the CES sample and motivate our subsequent modelling of party support using demographic predictors.
+
+**Figure 1: Party vote intention by education level (2021 CES sample).**
+
+```{r, echo = FALSE}
+party_by_education_plot <- party_by_education %>%
+  mutate(
+    education = factor(
+      education,
+      levels = c("HS_or_less", "College_or_postsec", "Bachelor_or_higher"),
+      labels = c(
+        "High school or less",
+        "College or other postsecondary",
+        "Bachelor's degree or higher"
+      )
+    ),
+    party = factor(
+      party,
+      levels = c("Liberal", "Conservative", "NDP", "Bloc", "Green"),
+      labels = c("Liberal", "Conservative", "NDP", "Bloc Québécois", "Green")
+    )
+  )
+```
+
+```{r, echo=FALSE, out.width="80%", fig.align='center'}
+ggplot(party_by_education_plot,
+       aes(x = education, y = perc, fill = party)) +
+  geom_col() +
+  labs(x = "Education level", y = "Percent of respondents", fill = "Party") +
+  ylim(0, 100) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+To complement the numerical summaries, **Figure 1 (Party Vote Intention by Education)** displays the distribution of party preferences across the three education groups in the CES sample. Each bar represents the percentage of respondents within an education level who intend to vote for each party. The visualization shows several clear patterns. Liberal support is strongest among respondents with a bachelor’s degree or higher, while Conservative support increases as educational attainment decreases, peaking among those with a high school education or less. NDP support is fairly stable across education levels, but is highest among college/postsecondary respondents and slightly lower for the other two. Support for smaller parties such as the Bloc and Green is comparatively low and varies only modestly across groups. Overall, the plot highlights meaningful differences in party preferences by education level with no single group overwhelmingly favors one party over the others, reinforcing why education is an important predictor in modelling Canadian voting behaviour. Together, the tables and the figure give a concise and organized summary of the key variables used in our analysis, and all data cleaning, summaries, and visualizations were produced in R using the tidyverse suite.
+
+# 3 Methods
+
+The purpose of this analysis is to estimate national vote intentions for the five major Canadian federal parties by combining predictive models fit to the CES 2021 survey with population counts from the 2021 Census. Because the CES sample is not demographically representative of the Canadian population, we follow a two-step workflow: (1) fit logistic regression models predicting support for each party based on demographic variables, and (2) post-stratify the model predictions using census-defined demographic cells. All data cleaning, modelling, and post-stratification were conducted in R.
+
+## 3.1 Model Specifics
+
+Voting intention in the CES consists of five unordered categories: Conservative, Liberal, NDP, Bloc, and Green. Logistic regression is appropriate for this analysis because each one-vs-rest outcome is binary, and the model provides interpretable estimates of how demographic characteristics shift the probability of supporting a given party. This model is also widely used in political behaviour research because it produces interpretable estimates of how demographic characteristics shift the log-odds of supporting each party. To model these outcomes, we use a one-vs-rest logistic regression framework, fitting a separate model for each party. For a given party k, we define a binary outcome equal to 1 if the respondent intends to vote for that party and 0 otherwise. The general model for party k is: $$ \log\left(\frac{p_i^{(k)}}{1 - p_i^{(k)}}\right)=\beta_0^{(k)}+ \beta_1^{(k)} \,\text{Age}_i + \beta_2^{(k)} \,\text{Gender}_i+ \beta_3^{(k)} \,\text{Province}_i+ \beta_4^{(k)} \,\text{Education}_i$$Where $p_i^{(k)} = P(Y_i^{(k)}=1)$ is the probability that respondent i supports party k, $\beta_0^{(k)}$is the intercept representing the baseline log-odds of supporting party k, and $\beta_j^{(k)}$ represents how each demographic characteristic shifts the log-odds of supporting party k relative to the model’s reference category. In practice, rather than writing out five separate models explicitly, we implement this structure by looping over the five party labels in R and fitting the same logistic regression specification to each party. This produces a set of five parallel one-vs-rest models consistent with the general formulation above. Because the five logistic models are estimated independently, their predicted probabilities do not necessarily sum to one within each demographic cell. We therefore normalize the predictions so that support across the five parties sums to one. Additionally, since the Bloc Québécois only fields candidates in Quebec, we set its predicted probability to zero for all non-Quebec census cells. This modelling approach assumes that the relationship between demographics and party support is stable across the sample and the population, and that individuals within the same demographic cell have similar voting probabilities. These assumptions are standard in post-stratification and consistent with prior applications in survey research.
+
+```{r, include=FALSE}
+
+survey_data <- survey_data %>%
+  mutate(
+    age = factor(age, levels = c("18-29","30-44","45-64","65plus")),
+    education = factor(education, levels = c("HS_or_less","College_or_postsec","Bachelor_or_higher")),
+    gender = factor(gender, levels = c("Man","Woman")),
+    prov = factor(prov, levels = c("BC","AB","SK","MB","ON","QC","NB","NS","PE","NL","Territories")),
+    party = factor(party, levels = c("Conservative","Liberal","NDP","Bloc","Green"))
+  )
+
+parties <- levels(survey_data$party)
+
+# Creating the Model
+fits <- lapply(parties, function(p)
+  glm(I(party == p) ~ age + prov + education + gender,
+      data = survey_data, family = binomial)
+)
+names(fits) <- parties
+
+# Model Results (to Report in Results section)
+# summary(model)
+# OR
+# broom::tidy(model)
+
+### Don't show the results/output here...
+
+```
+
+## 3.2 Post-Stratification
+
+Post-stratification adjusts the model-based predictions so that they reflect the demographic structure of the Canadian population rather than the CES sample. We construct cells using age, gender, education, and province because these four variables are measured consistently in both the CES and Census and are well-established predictors of political attitudes in Canada. Other CES variables, such as income or ideology, were not included because equivalent population-level benchmarks are not available in the Census microdata. Because the CES is not fully representative, relying on unadjusted sample proportions would lead to biased vote-share estimates. We construct a post-stratification table using four harmonized demographic variables — age, gender, province/territory, and education — each coded identically in both the CES and Census datasets. These variables define 264 demographic cells (4 age groups × 2 genders × 11 provinces/territories × 3 education levels), and the Census provides the corresponding population counts $N_j$ for each cell. For each cell j and party k, the fitted logistic regression model generates a predicted probability $\hat{y}_j^{(k)}$. Because the five one-vs-rest logistic models are fit independently, their predicted probabilities do not necessarily sum to one. We therefore normalize the predictions within each cell so that the five party probabilities sum to 1. Additionally, because the Bloc Québécois only fields candidates in Quebec, its predicted probability is set to zero for all non-Quebec census cells. After these adjustments, the post-stratified national vote-share estimate for party k is computed as: $$ \hat{y}^{(k)}_{\text{PS}}=\frac{\sum_j N_j \,\hat{y}_j^{(k)}}{\sum_j N_j} $$
+
+To quantify the uncertainty of the post-stratified estimates, we also compute bootstrap confidence intervals. We repeatedly resample the CES dataset with replacement, refit the logistic models on each bootstrap sample, and recompute the post-stratified vote-share estimates. The empirical distribution of these bootstrap replicates yields percentile-based confidence intervals that incorporate both sampling variability and model-fitting uncertainty. This procedure is performed for all five parties, yielding population-representative estimates of national vote intention. Post-stratification relies on the assumption that individuals within the same demographic cell have similar voting probabilities and that the logistic models capture the major demographic predictors of vote choice. Despite this limitation, logistic regression combined with census-based post-stratification is widely used because it leverages rich survey data while anchoring estimates to accurate population totals.
+
+# 4 Results
+
+```{r, include=FALSE}
+
+# Creating the Model
+
+census_cells <- census_data %>%
+  group_by(age, prov, education, gender) %>%
+  summarise(N = n(), .groups = "drop") %>%
+  mutate(
+    age = factor(age, levels = levels(survey_data$age)),
+    prov = factor(prov, levels = levels(survey_data$prov)),
+    education = factor(education, levels = levels(survey_data$education)),
+    gender = factor(gender, levels = levels(survey_data$gender))
+  )
+
+pred_mat <- sapply(parties, function(p)
+  predict(fits[[p]], newdata = census_cells, type = "response")
+)
+
+#Bloc option only applies to Quebec residents
+if ("Bloc" %in% colnames(pred_mat)) {
+  pred_mat[census_cells$prov != "QC", "Bloc"] <- 0
+}
+
+
+row_sums <- rowSums(pred_mat)
+probs <- pred_mat / pmax(row_sums, 1e-9)
+
+# Model Results (to Report in Results section)
+# summary(model)
+# OR
+# broom::tidy(model)
+```
+
+```{r, include=FALSE}
+w <- census_cells$N
+pred_popvote <- colSums(probs * w) / sum(w) 
+pred_popvote
+```
+
+```{r, include=FALSE}
+
+set.seed(2025); B <- 300
+boot_share <- replicate(B, {
+  idx  <- sample.int(nrow(survey_data), replace = TRUE)
+  sd_b <- survey_data[idx, ]
+
+  # fit logistic for each party
+  fits_b <- setNames(lapply(parties, function(p)
+    glm(I(party==p) ~ age + prov + education + gender,
+        data = sd_b, family = binomial)
+  ), parties)
+
+  # prediction
+  pred_b <- sapply(parties, function(p)
+    predict(fits_b[[p]], newdata = census_cells, type = "response")
+  )
+
+  # Only Bloc in quebec
+  if ("Bloc" %in% colnames(pred_b)) pred_b[census_cells$prov!="QC","Bloc"] <- 0
+  probs_b <- pred_b / pmax(rowSums(pred_b), 1e-9)
+
+  # poststrs
+  colSums(probs_b * w) / sum(w)
+})
+
+
+```
+
+```{r, include=FALSE}
+ci_share <- t(apply(boot_share, 1, quantile, c(.025, .975)))  # 95% CI
+
+ci_share
+```
+
+**Table 3: Top predictors (by \|z\|), odds ratios for each one-vs-rest logistic model.**
+
+```{r logit_presentation, echo=FALSE, message=FALSE, warning=FALSE, results='asis'}
+suppressPackageStartupMessages({
+  library(dplyr); library(broom); library(knitr); library(purrr)
+})
+
+coef_long <- purrr::imap_dfr(fits, ~
+  broom::tidy(.x, exponentiate = TRUE) %>%   # OR = exp(coef)
+    mutate(Party = .y)
+) %>%
+  filter(term != "(Intercept)") %>%
+  rename(Term = term,
+         OR   = estimate,
+         SE   = std.error,
+         z    = statistic,
+         p    = p.value) %>%
+  mutate(separation = !is.finite(OR) | OR > 1e3,
+         OR = ifelse(separation, NA_real_, OR))
+
+top_tab <- coef_long %>%
+  filter(!separation) %>%
+  group_by(Party) %>%
+  slice_max(order_by = abs(z), n = 3, with_ties = FALSE) %>%
+  ungroup() %>%
+  transmute(
+    Party, Term,
+    `Odds ratio` = OR,
+    `p-value`    = p
+  )
+
+knitr::kable(
+  top_tab,
+  caption = "",
+  booktabs = TRUE, digits = 3, align = c("l","l","r","r")
+)
+
+fmt_orp <- function(df, party, term){
+  row <- dplyr::filter(df, Party == party, Term == term)
+  if(nrow(row) == 0)            return("—")
+  if(is.na(row$OR[1]))          return("Not estimable (separation)")
+  sprintf("OR %.2f (p = %.3f)", row$OR[1], row$p[1])
+}
+```
+
+
+**Logistic regression presentation and context.** 
+Table 3 reports the top predictors (by |z|) from each one-vs-rest model as **odds ratios with p-values (no CIs)**, interpreted relative to the reference groups (age = `r levels(survey_data$age)[1]`, province = `r levels(survey_data$prov)[1]`, education = `r levels(survey_data$education)[1]`, gender = `r levels(survey_data$gender)[1]`). Illustratively, for **Conservatives**, the contrast **65+ vs 18–29** is `r fmt_orp(coef_long, "Conservative", "age65plus")`, indicating higher support among older voters. For **Liberals**, **Bachelor_or_higher vs HS_or_less** is `r fmt_orp(coef_long, "Liberal", "educationBachelor_or_higher")`, consistent with education gradients. For the **Bloc**, province creates (quasi-)complete separation (outside Quebec the outcome is essentially zero), so the **QC vs reference province** effect is **`r fmt_orp(coef_long, "Bloc", "provQC")`**; accordingly we model this restriction structurally in prediction (Bloc set to zero outside QC) and focus on non-province covariates for interpretation. These patterns align with the post-stratified vote shares: age and province contrasts largely track the population-weighted shifts, while gender effects are comparatively small. A compact table is presented here; **full GLM outputs via `summary()` appear in the Appendix (Tables A1–A5).**
+
+
+
+
+**Table 4: Predicted national popular vote with 95% CIs**
+
+|                                      | Conservative    | Liberal         | NDP             | Bloc            | Green           |
+|------------|------------|------------|------------|------------|------------|
+| Predicted Percentage of Popular Vote | 0.325           | 0.314           | 0.246           | 0.085           | 0.030           |
+| 95% CI (bootstrap, B=300)            | \[0.310–0.340\] | \[0.299–0.328\] | \[0.232–0.260\] | \[0.079–0.091\] | \[0.024–0.037\] |
+
+```{r,echo=FALSE}
+library(tibble); library(dplyr); library(forcats); library(ggplot2); library(scales)
+
+plot_df <- tibble(Party = names(pred_popvote)) %>%
+  mutate(
+    y_hat  = as.numeric(pred_popvote[Party]),   
+    y_low  = ci_share[Party, 1],                
+    y_high = ci_share[Party, 2]                 
+  )
+
+ggplot(plot_df, aes(x = fct_reorder(Party, y_hat), y = y_hat)) +
+  geom_col() +
+  geom_errorbar(aes(ymin = y_low, ymax = y_high), width = 0.2) +
+  coord_flip() +
+  scale_y_continuous(labels = percent) +
+  labs(x = NULL, y = "Predicted popular vote (%)",
+       title = "Figure 2: Predicted national popular vote with 95% CIs") +
+  theme_minimal(base_size = 12)
+
+
+```
+
+**Results (national popular vote, post-stratified).** Using one-vs-rest logistic regressions predicted on Province × Age × Education × Gender census cells, row-normalized within cell, and then post-stratified by cell population, we estimate the national popular-vote shares as: **Conservative `r scales::percent(pred_popvote['Conservative'], 0.1)`** (95% CI `r paste0(scales::percent(ci_share['Conservative',1],0.1),'–',scales::percent(ci_share['Conservative',2],0.1))`), **Liberal `r scales::percent(pred_popvote['Liberal'], 0.1)`** (95% CI `r paste0(scales::percent(ci_share['Liberal',1],0.1),'–',scales::percent(ci_share['Liberal',2],0.1))`), **NDP `r scales::percent(pred_popvote['NDP'], 0.1)`** (95% CI `r paste0(scales::percent(ci_share['NDP',1],0.1),'–',scales::percent(ci_share['NDP',2],0.1))`), **Bloc `r scales::percent(pred_popvote['Bloc'], 0.1)`** (95% CI `r paste0(scales::percent(ci_share['Bloc',1],0.1),'–',scales::percent(ci_share['Bloc',2],0.1))`), and **Green `r scales::percent(pred_popvote['Green'], 0.1)`** (95% CI `r paste0(scales::percent(ci_share['Green',1],0.1),'–',scales::percent(ci_share['Green',2],0.1))`) (see Table 4; Figure 2). The Conservative–Liberal lead is small—about **`r scales::percent(abs(pred_popvote['Conservative'] - pred_popvote['Liberal']), 0.1)`**—and their confidence intervals overlap, so neither party is statistically distinguishable as the national popular-vote leader. In contrast, the NDP’s interval does not overlap with those of the two leading parties, clearly placing it third. A compact presentation of key logistic coefficients is provided in **Table\~**\ref{tab:logit-summary}; full GLM summaries (`summary()`) are reported in the **Appendix** (Tables 5-9).
+
+**Interpretation, uncertainty, and reasonableness.** Uncertainty bands are obtained via a non-parametric bootstrap (B = 300 resamples) by resampling respondents, refitting the models, predicting to census cells, enforcing a structural zero for the Bloc outside Quebec, row-normalizing within cells, and post-stratifying. Interval widths are roughly **r scales::percent(ci_share['Conservative',2]-ci_share['Conservative',1], 0.1)** for Conservatives and **r scales::percent(ci_share['Liberal',2]-ci_share['Liberal',1], 0.1)** for Liberals, with relatively wider *relative* bands for smaller parties—expected when base shares are low. As a consistency check, cell-wise probabilities sum to 1 and national shares sum to **r round(sum(pred_popvote), 3)**. Substantively, the pattern is plausible: Conservatives and Liberals are neck-and-neck nationally, NDP is a clear third, the Bloc’s national share is modest but concentrated in Quebec (we set Bloc to zero for non-QC cells per the survey instrument’s display logic; Canadian Election Study Team, 2021), and Green remains small. These are **popular-vote shares**, not seat projections; turnout and riding-level effects are not modeled, so claims of a definitive national lead for the two front-runners should be made cautiously given their overlapping intervals.
+
+
+# 5 Discussion
+
+Summary of Purpose, Hypothesis, Methods, and Key Findings The goal of this analysis was to estimate national popular vote shares by combining CES 2021 survey data with population counts from the 2021 Canadian Census. Our main hypothesis was that voting preferences in the CES sample are systematically related to observable demographic characteristics—specifically age, education, gender, and province—and that correcting for the population distribution of these characteristics would noticeably change the estimated vote shares. To evaluate this, we fitted separate logistic regression models for each of the five major parties and then applied post-stratification using census-defined demographic cells. The population-adjusted results indicate that the Conservatives are projected to receive 32.5% of the vote, the Liberals 31.4%, the NDP 24.6%, the Bloc Québécois 8.5%, and the Green Party 3.0%.
+
+Interpretation and Big-Picture Meaning The predictions reflect meaningful differences in party support across demographic groups. For example, the model suggests stronger Liberal support among younger and higher-educated voters, while the Conservatives perform better among older respondents and in the Prairie provinces. NDP support is more evenly distributed but tends to be higher among highly educated voters. The Bloc’s support appears only in Quebec, as expected. Compared to using raw CES proportions, the post-stratified estimates incorporate Canada’s actual demographic composition, making the results more representative of the national electorate. This shows that demographic adjustment has a substantial effect on overall vote share estimates.
+
+Limitations: Specific Issues in the Model and Data Several limitations affect the accuracy of these estimates. First, we used separate one-vs-rest logistic regressions for each party rather than a single multinomial model, meaning the party probabilities do not naturally sum to one and require normalization. This may distort competition between parties that draw support from similar voters, such as the Liberals and the NDP. Second, post-stratification only adjusts for observed demographic variables; factors such as ideology, political interest, or campaign effects cannot be incorporated because they are not available in the census. Third, harmonizing CES and census data required collapsing some variables—especially education and age—into broad categories, which reduces the model’s ability to capture finer differences. Finally, CES survey responses can contain non-sampling errors such as inaccurate self-reports, nonresponse bias, or undercoverage of certain demographic groups.
+
+Future Improvements and Concluding Remarks Future work could improve the analysis by fitting a full multinomial logistic model or using a Bayesian multilevel framework. Multilevel models combined with poststratification have been shown to produce more accurate subgroup and small-area estimates, especially in election forecasting and opinion estimation (Park, Gelman, & Bafumi, 2004). Incorporating additional variables that exist in both CES and the census - such as income or urbanicity - may also strengthen predictive power. Finally, extending the approach to produce province-level post-stratified estimates would provide more detailed insight into regional political patterns. Overall, combining CES-based modeling with census post-stratification offers a clear and interpretable way to estimate national vote intentions, and further methodological improvements could make these predictions more robust.
+
+# 6 Generative AI Statement
+
+In completing this assignment, our group used ChatGPT solely as a supplementary tool to support. It never replaced our independent critical thinking, analysis, or decision-making. The tool assisted primarily with language-related tasks, including refining grammar, improving clarity, adjusting sentence structure, and ensuring that our writing met academic standards. Any improvements generated through ChatGPT were reviewed and edited by our group to ensure they accurately reflected our own ideas and reasoning.
+
+When drafting code for figures and exploratory visualizations, we occasionally used ChatGPT to clarify R syntax, troubleshoot minor errors, and improve the readability of exploratory figures. While ChatGPT offered suggestions for adjusting visualization aesthetics (e.g. axis rotation), all analytical decisions—including variable harmonization, model planning, post-stratification structure, and interpretation of results—were developed independently by our group. ChatGPT never generated analyses, statistical conclusions, or methodological arguments on our behalf.
+
+We also relied on ChatGPT to assist with citation formatting and APA style verification. Whenever the tool suggested references or interpretations, our group independently verified the sources and ensured that only materials we had directly accessed were included in our bibliography. In practice, almost all cited materials were provided by the course itself or obtained through reputable academic sources such as Google Scholar; we did not rely on ChatGPT-generated sources for our references. ChatGPT’s role was limited to supporting the mechanical aspects of writing—such as formatting citations, improving transitions, and enhancing clarity of expression—rather than determining the substance, direction, or academic foundations of our arguments. All ideas, analyses, interpretations, interpretation of the CES and Census variables, and final written content were developed, reviewed, and validated entirely by our group. ChatGPT did not generate research ideas, conduct any analysis, or contribute to the conceptual reasoning behind our methodological choices. Its role remained strictly assistive, limited to editing and organization, and did not influence the substantive contributions of the assignment.
+
+We adhered fully to the course’s academic integrity guidelines. The originality, critical thinking, interpretation, modeling decisions, and analytical rigor in this report represent our group’s own work. AI tools contributed only to minor editorial, organizational, and formatting support, and never replaced human judgment, analysis, or decision-making at any stage of the project.
+
+# 7 Ethics Statement
+
+This project does not require Research Ethics Board (REB) approval because all data used-the CES 2021 survey and the 2021 Canadian Census-are fully de-identified, publicly available datasets. No personally identifiable information is provided in either source, and the analysis does not involve collecting new data from human participants. Since all observations are anonymous and no attempt was made to re-identify individuals or link responses across datasets, the work falls outside the scope of human-subject research requiring REB review.
+
+Participant privacy was protected by using only aggregate demographic variables such as age, gender, education, and province. All analysis was conducted at the cell level rather than the individual level. Some CES respondents who identified outside the man or woman binary were excluded because these gender categories are not represented in the census data, and including them would prevent valid post-stratification. This exclusion was based solely on data compatibility requirements, not on any value judgment about gender identity. Future work should incorporate more inclusive demographic categories as population data allow.
+
+# 8 Bibliography
+
+1.  Allaire, J. J., Xie, Y., McPherson, J., & RStudio, PBC. (2020). *R Markdown: Code Chunks*. RStudio. <https://rmarkdown.rstudio.com/lesson-7.html>
+
+2.  Blais, A., & Loewen, P. (2009). *Youth electoral engagement in Canada*. Elections Canada. <https://www.elections.ca/content.aspx?section=res&dir=rec/part/youeng&document=index&lang=e>
+
+3.  Canadian Election Study Team. (2021). *2021 Canadian Election Study: Technical report and codebook*. Canadian Election Study.
+
+4.  Fournier, P., Gidengil, E., Nevitte, N., Blais, A., & Everitt, J. (2019). *Dominance and decline: Making sense of recent Canadian elections* (2nd ed.). University of Toronto Press. [https://www.researchgate.net/publication/362181298_Dominance_and_Decline\_ Making_Sense_of_Recent_Canadian_Elections](https://www.researchgate.net/publication/362181298_Dominance_and_Decline_Making_Sense_of_Recent_Canadian_Elections)
+
+5.  Gaspard, V. (2022). *Canada’s ongoing debate: The federal voting age* (Major Research Paper). University of Ottawa.
+
+6.  Gelman, A., & Little, T. C. (1997). *Poststratification into many categories using hierarchical logistic regression* (Survey Methodology, 23(2), 127-135). Statistics Canada. <https://sites.stat.columbia.edu/gelman/research/published/poststrat3.pdf>
+
+7.  Gidengil, E., Nevitte, N., Blais, A., Everitt, J., & Fournier, P. (2012). *Dominance and decline: Making sense of recent Canadian elections*. University of Toronto Press. <https://dokumen.pub/dominance-and-decline-making-sense-of-recent-canadian-elections-9781442603905.html>
+
+8.  OpenAI. (2024). *ChatGPT* \[Large language model\]. <https://chat.openai.com/>
+
+9.  Park, D. K., Gelman, A., & Bafumi, J. (2017). Bayesian Multilevel Estimation with Poststratification: State-Level Estimates from National Polls. Political Analysis, 12(4), 375–385. doi:10.1093/pan/mph024
+
+# 9 Appendix
+
+## The tables below report GLM coefficients (log-odds) for each one-vs-rest model: term, estimate, standard error, z, and p.
+
+```{r appx-models, results='asis', echo=FALSE, message=FALSE, warning=FALSE}
+suppressPackageStartupMessages({
+  library(broom); library(knitr); library(dplyr); library(purrr)
+})
+
+purrr::walk2(fits, seq_along(fits), function(m, i) {
+  party <- names(fits)[i]
+
+  tab <- broom::tidy(m) |>
+    dplyr::select(term, estimate, std.error, statistic, p.value)
+
+  cat("\n\n-- ", party, "", sep = "")
+
+  print(knitr::kable(
+    tab,
+    booktabs = TRUE, digits = 3,
+    caption = sprintf("\\label{tab:app-%s} %s model coefficients (log-odds)",
+                      tolower(party), i, party)
+  ))
+})
+```

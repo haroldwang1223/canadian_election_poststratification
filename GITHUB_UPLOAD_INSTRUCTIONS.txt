@@ -1,0 +1,12 @@
+Upload these items to GitHub:
+- README.md
+- analysis folder
+- data folder
+
+Do not upload:
+- raw CSV files
+- PDF reports from the course submission
+- .RData, .Rhistory, .DS_Store, or draft files
+
+Optional:
+Create a file called .gitignore on GitHub and paste the contents from the .gitignore file included in this clean package.
